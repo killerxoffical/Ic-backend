@@ -43,6 +43,8 @@ const MAX_CANDLES = 2880; // ২ দিন (৪৮ ঘণ্টা × ৬০ ম
 const SMART_AUTO_PILOT = true;
 
 const markets = {};
+const marketAliasIndex = {};
+const initializingMarkets = new Map();
 const activeTradesDb = {};
 const activeCommandsDb = {};
 const tradeOverridesDb = {};
@@ -60,11 +62,65 @@ db.ref('admin/tradeOverrides').on('value', snap => {
     Object.assign(tradeOverridesDb, val);
 });
 
-// Cache users to make sync decisions in real-time (Zero Bandwidth & Ultra-Fast)
+// Cache users & mentors + fast O(1) per-market active trades index for 100+ concurrent traders
 const usersCache = {};
-db.ref('users').on('child_added', snap => { usersCache[snap.key] = snap.val(); });
-db.ref('users').on('child_changed', snap => { usersCache[snap.key] = snap.val(); });
-db.ref('users').on('child_removed', snap => { delete usersCache[snap.key]; });
+const mentorsCache = {};
+const mentorCodeToUid = {};
+const activeTradesByMarketPath = {}; // marketPath -> Map(tradeId -> tradeObj)
+
+function rebuildUserActiveTradesIndex(uid, prevUser, nextUser) {
+    if (prevUser && prevUser.activeTrades) {
+        for (const tid in prevUser.activeTrades) {
+            const ut = prevUser.activeTrades[tid];
+            if (!ut) continue;
+            const mPath = marketPathFromId(ut.marketId || ut.market || ut.asset);
+            if (mPath && activeTradesByMarketPath[mPath]) {
+                activeTradesByMarketPath[mPath].delete(tid);
+            }
+        }
+    }
+    if (nextUser && nextUser.activeTrades) {
+        for (const tid in nextUser.activeTrades) {
+            const ut = nextUser.activeTrades[tid];
+            if (!ut || ut.isDemo || ut.isTournament) continue;
+            const mPath = marketPathFromId(ut.marketId || ut.market || ut.asset);
+            if (!mPath) continue;
+            if (!activeTradesByMarketPath[mPath]) activeTradesByMarketPath[mPath] = new Map();
+            activeTradesByMarketPath[mPath].set(tid, { ...ut, uid, id: tid, marketId: ut.marketId || ut.market || mPath });
+        }
+    }
+}
+
+db.ref('users').on('child_added', snap => {
+    const val = snap.val();
+    usersCache[snap.key] = val;
+    rebuildUserActiveTradesIndex(snap.key, null, val);
+});
+db.ref('users').on('child_changed', snap => {
+    const prev = usersCache[snap.key];
+    const val = snap.val();
+    usersCache[snap.key] = val;
+    rebuildUserActiveTradesIndex(snap.key, prev, val);
+});
+db.ref('users').on('child_removed', snap => {
+    const prev = usersCache[snap.key];
+    delete usersCache[snap.key];
+    rebuildUserActiveTradesIndex(snap.key, prev, null);
+});
+
+function indexMentorRecord(uid, data) {
+    mentorsCache[uid] = data;
+    if (data && data.mentorId) {
+        mentorCodeToUid[String(data.mentorId)] = uid;
+    }
+}
+db.ref('mentors').on('child_added', snap => indexMentorRecord(snap.key, snap.val()));
+db.ref('mentors').on('child_changed', snap => indexMentorRecord(snap.key, snap.val()));
+db.ref('mentors').on('child_removed', snap => {
+    const prev = mentorsCache[snap.key];
+    if (prev && prev.mentorId) delete mentorCodeToUid[String(prev.mentorId)];
+    delete mentorsCache[snap.key];
+});
 
 // ক্যাশ করা সার্ভার ইউআরএল (Keep-Alive এর জন্য)
 let cachedServerUrl = "";
@@ -205,9 +261,12 @@ function findMarket(marketId) {
     if (!marketId) return null;
     const cleanId = String(marketId).trim();
     if (markets[cleanId]) return markets[cleanId];
+    if (marketAliasIndex[cleanId]) return marketAliasIndex[cleanId];
 
     const targetPath = marketPathFromId(cleanId);
     const targetClean = cleanId.toLowerCase();
+    if (marketAliasIndex[targetPath]) return marketAliasIndex[targetPath];
+    if (marketAliasIndex[targetClean]) return marketAliasIndex[targetClean];
 
     for (const k in markets) {
         const m = markets[k];
@@ -488,37 +547,52 @@ function generatePatternCandle(timestamp, open, spec) {
 
 async function initializeNewMarket(marketId) {
     if (!marketId) return null;
+    const existing = findMarket(marketId);
+    if (existing) return existing;
+
     const path = marketPathFromId(marketId);
-    let startPrice = 1.15;
-
-    try {
-        const liveSnap = await db.ref(`markets/${path}/live`).once('value');
-        if (liveSnap.val()?.price) startPrice = liveSnap.val().price;
-    } catch (e) { }
-
-    const nowPeriod = Math.floor(Date.now() / TIMEFRAME) * TIMEFRAME;
-    const candles = [];
-    let currentPrice = startPrice;
-
-    for (let i = HISTORY_SEED_COUNT; i > 0; i--) {
-        const c = generateHistoricalCandle(nowPeriod - (i * TIMEFRAME), currentPrice, false);
-        candles.push(c);
-        currentPrice = c.close;
+    const initKey = path || String(marketId).toLowerCase();
+    if (initializingMarkets.has(initKey)) {
+        return initializingMarkets.get(initKey);
     }
 
-    const marketObj = {
-        marketId,
-        marketPath: path,
-        marketName: marketId,
-        history: candles,
-        currentPrice: currentPrice,
-        lastMove: 0
-    };
-    markets[marketId] = marketObj;
-    if (path && path !== marketId && !markets[path]) {
-        markets[path] = marketObj;
-    }
-    return marketObj;
+    const initPromise = (async () => {
+        let startPrice = 1.15;
+        try {
+            const liveSnap = await db.ref(`markets/${path}/live`).once('value');
+            if (liveSnap.val()?.price) startPrice = liveSnap.val().price;
+        } catch (e) { }
+
+        const nowPeriod = Math.floor(Date.now() / TIMEFRAME) * TIMEFRAME;
+        const candles = [];
+        let currentPrice = startPrice;
+
+        for (let i = HISTORY_SEED_COUNT; i > 0; i--) {
+            const c = generateHistoricalCandle(nowPeriod - (i * TIMEFRAME), currentPrice, false);
+            candles.push(c);
+            currentPrice = c.close;
+        }
+
+        const marketObj = {
+            marketId,
+            marketPath: path,
+            marketName: marketId,
+            history: candles,
+            currentPrice: currentPrice,
+            lastMove: 0
+        };
+        // Store once in markets (canonical key) and map aliases in marketAliasIndex so ticker never double-ticks a market
+        markets[marketId] = marketObj;
+        marketAliasIndex[marketId] = marketObj;
+        marketAliasIndex[String(marketId).toLowerCase()] = marketObj;
+        if (path) marketAliasIndex[path] = marketObj;
+        return marketObj;
+    })().finally(() => {
+        initializingMarkets.delete(initKey);
+    });
+
+    initializingMarkets.set(initKey, initPromise);
+    return initPromise;
 }
 
 
@@ -528,26 +602,40 @@ async function initializeNewMarket(marketId) {
 function getActiveTradesForMarket(marketId) {
     const tradeMap = new Map();
     const mPath = marketPathFromId(marketId);
-    // 1. From activeTradesDb
-    const fromMarket = activeTradesDb[marketId] || {};
+    // 1. From activeTradesDb (may lack openPrice, enriched below from usersCache index)
+    const fromMarket = activeTradesDb[marketId] || activeTradesDb[mPath] || {};
     for (const tid in fromMarket) {
         if (fromMarket[tid]) tradeMap.set(tid, { ...fromMarket[tid], id: tid, marketId: marketId });
     }
-    // 2. From usersCache
-    for (const uid in usersCache) {
-        const u = usersCache[uid];
-        if (u && u.activeTrades) {
-            for (const tid in u.activeTrades) {
-                const ut = u.activeTrades[tid];
-                if (!ut) continue;
-                const uMarketPath = marketPathFromId(ut.marketId || ut.market || ut.asset);
-                if (ut.marketId === marketId || ut.market === marketId || uMarketPath === mPath) {
-                    tradeMap.set(tid, { ...ut, uid, id: tid, marketId: marketId });
-                }
-            }
+    // 2. O(active trades in market) from indexed usersCache
+    const indexed = activeTradesByMarketPath[mPath];
+    if (indexed) {
+        for (const [tid, ut] of indexed.entries()) {
+            const existing = tradeMap.get(tid);
+            tradeMap.set(tid, existing ? { ...existing, ...ut, id: tid, marketId: marketId } : { ...ut, id: tid, marketId: marketId });
         }
     }
     return Array.from(tradeMap.values()).filter(t => !t.isDemo && !t.isTournament);
+}
+
+function getExpiringTradesForCandle(activeTrades, currentPeriod) {
+    if (!activeTrades || activeTrades.length === 0) return [];
+    const candleEnd = currentPeriod + TIMEFRAME;
+    return activeTrades.filter(t => t.expiryTimestamp && t.expiryTimestamp > currentPeriod && t.expiryTimestamp <= candleEnd + 2000);
+}
+
+function buildTradesSignature(trades) {
+    if (!trades || trades.length === 0) return '0';
+    let up = 0, down = 0;
+    const ids = [];
+    for (let i = 0; i < trades.length; i++) {
+        const t = trades[i];
+        const amt = parseFloat(t.amount || 0);
+        if (t.direction === 'UP') up += amt;
+        else if (t.direction === 'DOWN') down += amt;
+        ids.push(t.id || t.tradeId || i);
+    }
+    return `${trades.length}:${up.toFixed(2)}:${down.toFixed(2)}:${ids.sort().join(',')}`;
 }
 
 function getCommandBias(cmd, cloneData) {
@@ -564,6 +652,12 @@ function getCommandBias(cmd, cloneData) {
         return 'RED';
     }
     return 'GREEN';
+}
+
+function isCommandActive(cmd, nowTs = Date.now()) {
+    if (!cmd) return false;
+    if (cmd.expiresAt) return nowTs <= cmd.expiresAt;
+    return (nowTs - (cmd.timestamp || 0)) < 600000;
 }
 
 // =====================================================================
@@ -704,9 +798,90 @@ function getUserTier(user) {
     return 'beginner';
 }
 
-function calculateAutoPilotDecision(expiringTrades, allActiveTrades) {
-    const relevantTrades = (expiringTrades && expiringTrades.length > 0) ? expiringTrades : (allActiveTrades || []);
-    if (!relevantTrades || relevantTrades.length === 0) {
+function evaluateSingleUserTradeOutcome(uData, totalBet) {
+    const user = uData || {};
+    const realBal = parseFloat(user.realBalance || 0);
+    const bonusBal = parseFloat(user.bonusBalance || 0);
+    const currentBal = realBal + bonusBal;
+    const betAmt = Math.max(0, parseFloat(totalBet || 0));
+    const preTradeBal = currentBal + betAmt;
+
+    // 19% Bet Spike Check
+    const isSpikeBet = (preTradeBal > 0) && (betAmt >= (preTradeBal * 0.19) - 0.001);
+
+    let intendedWin = false;
+    let baseReason = '';
+
+    // 1. Check Trade Sequence Loop
+    if (user.tradeLoop && user.tradeLoop.enabled && Array.isArray(user.tradeLoop.sequence) && user.tradeLoop.sequence.length > 0) {
+        const seq = user.tradeLoop.sequence;
+        const currentIdx = (parseInt(user.tradeLoop.currentIndex) || 0) % seq.length;
+        const targetStep = String(seq[currentIdx]).toUpperCase();
+        intendedWin = (targetStep === 'W' || targetStep === 'WIN');
+        baseReason = 'TRADE_LOOP_' + targetStep;
+    } else {
+        // 2. Check Admin User Mode
+        const tradeMode = String(user.tradeMode || user.tradePhase || '').toUpperCase();
+        if (tradeMode === 'FORCE_WIN' || tradeMode === 'WIN') {
+            intendedWin = true;
+            baseReason = 'ADMIN_FORCE_WIN';
+        } else if (tradeMode === 'FORCE_LOSS' || tradeMode === 'LOSS') {
+            intendedWin = false;
+            baseReason = 'ADMIN_FORCE_LOSS';
+        } else {
+            // 3. Deterministic User Total Balance Tier Engine (matches steering & resolution 100%)
+            const trail = user.tradeTrail;
+            const stageType = trail?.stageType || 'DRAIN';
+            const consLoss = trail?.consecutiveLosses || 0;
+            const consWins = trail?.consecutiveWins || 0;
+
+            if (stageType === 'DRAIN' || stageType === 'KILL') {
+                intendedWin = consLoss >= 3;
+                baseReason = intendedWin ? 'NATURAL_BREATHER_WIN' : 'TIER_DRAIN_LOSS';
+            } else { // GROW
+                intendedWin = consWins < 3;
+                baseReason = intendedWin ? 'TIER_GROW_WIN' : 'NATURAL_BREATHER_LOSS';
+            }
+        }
+    }
+
+    // Read-only Deferred Wins / 19% Spike evaluation (persisted once at trade resolution)
+    const currentDeferred = Math.max(0, parseInt(user.deferredWins) || 0);
+    let willWin = false;
+    let finalReason = baseReason;
+    let deferredDelta = 0;
+
+    if (isSpikeBet) {
+        willWin = false;
+        if (intendedWin) {
+            deferredDelta = 1;
+            finalReason = `SPIKE_GUARD_SHIFTED_TO_LOSS (Deferred Win #${currentDeferred + 1})`;
+        } else {
+            finalReason = 'SPIKE_GUARD_LOSS';
+        }
+    } else if (currentDeferred > 0 && !intendedWin) {
+        willWin = true;
+        deferredDelta = -1;
+        finalReason = `DEFERRED_WIN_CONSUMED (Remaining: ${Math.max(0, currentDeferred - 1)})`;
+    } else {
+        willWin = intendedWin;
+    }
+
+    return {
+        willWin,
+        intendedWin,
+        isSpikeBet,
+        deferredDelta,
+        preTradeBal,
+        reason: finalReason
+    };
+}
+
+function calculateAutoPilotDecision(expiringTrades) {
+    // Only steer the current candle for trades actually expiring in THIS candle window!
+    // (2m/3m trades wait cleanly for their own expiry candle without distorting earlier candles)
+    const relevantTrades = expiringTrades || [];
+    if (relevantTrades.length === 0) {
         return { targetDirection: 'NATURAL', reason: 'NO_TRADES' };
     }
 
@@ -735,24 +910,19 @@ function calculateAutoPilotDecision(expiringTrades, allActiveTrades) {
         return { targetDirection: 'NATURAL', reason: 'NO_ACTIVE_USERS' };
     }
 
-    // -------------------------------------------------------------
-    // RULE 1: MULTI-TRADE MAJORITY OPPOSITE RULE
-    // "r oi time e onno ra trade nile tokhon ovarwall market e jedike beshi tar ulta jabe oi rule cholbe multy trade er"
-    // -------------------------------------------------------------
+    // RULE 1: MULTI-TRADE MAJORITY OPPOSITE RULE (2 to 100+ users in same expiry candle)
     if (uniqueUsers.size > 1) {
         let multiDir = 'RED';
         if (totalUp > totalDown) {
             multiDir = 'RED'; // UP volume is higher -> Market goes RED (DOWN), UP trades lose
         } else if (totalDown > totalUp) {
             multiDir = 'GREEN'; // DOWN volume is higher -> Market goes GREEN (UP), DOWN trades lose
+        } else if (countUp > countDown) {
+            multiDir = 'RED';
+        } else if (countDown > countUp) {
+            multiDir = 'GREEN';
         } else {
-            if (countUp > countDown) {
-                multiDir = 'RED';
-            } else if (countDown > countUp) {
-                multiDir = 'GREEN';
-            } else {
-                multiDir = Math.random() > 0.5 ? 'GREEN' : 'RED';
-            }
+            multiDir = Math.random() > 0.5 ? 'GREEN' : 'RED';
         }
         return {
             targetDirection: multiDir,
@@ -761,135 +931,39 @@ function calculateAutoPilotDecision(expiringTrades, allActiveTrades) {
         };
     }
 
-    // -------------------------------------------------------------
-    // RULE 2: SINGLE USER TRADING ENGINE
-    // Precedence:
-    // 1. 19% Bet Spike Guard (Aggressive bet >= 19% of Total Balance forces LOSS & defers WIN)
-    // 2. Saved Deferred Wins (consumed on normal bet to convert loss into win)
-    // 3. Trade Sequence Loop (10-trade W-L-W-L sequence)
-    // 4. Admin User Phase/Mode (FORCE_WIN / FORCE_LOSS)
-    // 5. User Total Balance Tier Rollercoaster (<=20, 20-70, 70-200, >200) with 3L-1W / 3W-1L Natural Interleaving
-    // -------------------------------------------------------------
+    // RULE 2: SINGLE USER TRADING ENGINE (read-only evaluation; trail/deferredWins persisted at resolution)
     const uData = usersCache[singleUserId] || {};
     const userPrimaryDirection = (totalUp >= totalDown) ? 'UP' : 'DOWN';
-
+    const totalBet = totalUp + totalDown;
     const realBal = parseFloat(uData.realBalance || 0);
     const bonusBal = parseFloat(uData.bonusBalance || 0);
-    const currentBal = realBal + bonusBal;
-    const totalBet = totalUp + totalDown;
-    const preTradeBal = currentBal + totalBet;
+    const preTradeBal = realBal + bonusBal + totalBet;
 
-    // 19% Bet Spike Check
-    const isSpikeBet = (preTradeBal > 0) && (totalBet >= (preTradeBal * 0.19) - 0.001);
-
-    // Determine Base Intended Outcome
-    let intendedWin = false;
-    let baseReason = '';
-
-    // Check Trade Sequence Loop
-    if (uData.tradeLoop && uData.tradeLoop.enabled && Array.isArray(uData.tradeLoop.sequence) && uData.tradeLoop.sequence.length > 0) {
-        const seq = uData.tradeLoop.sequence;
-        const currentIdx = (parseInt(uData.tradeLoop.currentIndex) || 0) % seq.length;
-        const targetStep = String(seq[currentIdx]).toUpperCase();
-        intendedWin = (targetStep === 'W' || targetStep === 'WIN');
-        baseReason = 'TRADE_LOOP_' + targetStep;
-    } else {
-        // Check Admin User Mode
-        const tradeMode = String(uData.tradeMode || uData.tradePhase || '').toUpperCase();
-        if (tradeMode === 'FORCE_WIN' || tradeMode === 'WIN') {
-            intendedWin = true;
-            baseReason = 'ADMIN_FORCE_WIN';
-        } else if (tradeMode === 'FORCE_LOSS' || tradeMode === 'LOSS') {
-            intendedWin = false;
-            baseReason = 'ADMIN_FORCE_LOSS';
-        } else {
-            // User Total Balance Tier Engine
-            let trail = uData.tradeTrail;
-            if (!trail && preTradeBal > 0) {
-                trail = initUserTradeTrail(preTradeBal);
-                db.ref(`users/${singleUserId}/tradeTrail`).set(trail).catch(()=>{});
-                uData.tradeTrail = trail;
-            } else if (trail && !trail.adminSet && preTradeBal > (trail.highestSeenBalance || 0) + 20) {
-                // Only re-init if NOT manually pinned by admin and user made a major new deposit (> +$20)
-                trail = initUserTradeTrail(preTradeBal);
-                db.ref(`users/${singleUserId}/tradeTrail`).set(trail).catch(()=>{});
-                uData.tradeTrail = trail;
-            }
-
-            const stageType = trail?.stageType || 'DRAIN';
-            const consLoss = trail?.consecutiveLosses || 0;
-            const consWins = trail?.consecutiveWins || 0;
-
-            if (stageType === 'DRAIN' || stageType === 'KILL') {
-                // Natural Interleaving: After 3 consecutive losses, give 1 natural breather win
-                if (consLoss >= 3) {
-                    intendedWin = true;
-                    baseReason = 'NATURAL_BREATHER_WIN';
-                } else {
-                    intendedWin = Math.random() < (stageType === 'KILL' ? 0.15 : 0.25);
-                    baseReason = intendedWin ? 'NATURAL_RANDOM_WIN' : 'TIER_DRAIN_LOSS';
-                }
-            } else { // GROW
-                // Natural Interleaving: After 3 consecutive wins, give 1 natural breather loss
-                if (consWins >= 3) {
-                    intendedWin = false;
-                    baseReason = 'NATURAL_BREATHER_LOSS';
-                } else {
-                    intendedWin = Math.random() < 0.85;
-                    baseReason = intendedWin ? 'TIER_GROW_WIN' : 'NATURAL_RANDOM_LOSS';
-                }
-            }
-        }
+    // Initialize tradeTrail once if missing (respecting adminSet)
+    if (!uData.tradeTrail && preTradeBal > 0) {
+        const trail = initUserTradeTrail(preTradeBal);
+        db.ref(`users/${singleUserId}/tradeTrail`).set(trail).catch(() => {});
+        uData.tradeTrail = trail;
+    } else if (uData.tradeTrail && !uData.tradeTrail.adminSet && preTradeBal > (uData.tradeTrail.highestSeenBalance || 0) + 20) {
+        const trail = initUserTradeTrail(preTradeBal);
+        db.ref(`users/${singleUserId}/tradeTrail`).set(trail).catch(() => {});
+        uData.tradeTrail = trail;
     }
 
-    // 🔥 SMART 19% BET SPIKE GUARD & WIN SHIFTING 🔥
-    // "tobe jodi balance er theke 19% er beshi trade nei oita loss hobe sshift hoye win thakle loss hobe oi win ta onno ekta loss er jayga nibe mane smart move hobe"
-    let willWin = false;
-    let finalReason = '';
-
-    if (isSpikeBet) {
-        if (intendedWin) {
-            // SHIFT WIN TO LOSS: user bet >= 19% on a winning trade!
-            willWin = false;
-            uData.deferredWins = (uData.deferredWins || 0) + 1;
-            db.ref(`users/${singleUserId}/deferredWins`).set(uData.deferredWins).catch(()=>{});
-            finalReason = `SPIKE_GUARD_SHIFTED_TO_LOSS (Deferred Win #${uData.deferredWins})`;
-        } else {
-            willWin = false;
-            finalReason = 'SPIKE_GUARD_LOSS';
-        }
-    } else {
-        // Normal trade (< 19% of Total Balance)
-        if ((uData.deferredWins || 0) > 0) {
-            if (!intendedWin) {
-                // Consume 1 deferred win: replace this scheduled loss with the saved win!
-                uData.deferredWins--;
-                db.ref(`users/${singleUserId}/deferredWins`).set(uData.deferredWins).catch(()=>{});
-                willWin = true;
-                finalReason = `DEFERRED_WIN_CONSUMED (Remaining: ${uData.deferredWins})`;
-            } else {
-                willWin = true;
-                finalReason = baseReason;
-            }
-        } else {
-            willWin = intendedWin;
-            finalReason = baseReason;
-        }
-    }
-
-    const targetDir = willWin
+    const evalRes = evaluateSingleUserTradeOutcome(uData, totalBet);
+    const targetDir = evalRes.willWin
         ? (userPrimaryDirection === 'UP' ? 'GREEN' : 'RED')
         : (userPrimaryDirection === 'UP' ? 'RED' : 'GREEN');
 
     return {
         targetDirection: targetDir,
-        reason: finalReason,
+        reason: evalRes.reason,
         details: {
             userId: singleUserId,
-            willWin,
-            isSpikeBet,
+            willWin: evalRes.willWin,
+            isSpikeBet: evalRes.isSpikeBet,
             totalBet,
-            preTradeBal,
+            preTradeBal: evalRes.preTradeBal,
             deferredWins: uData.deferredWins || 0,
             tier: uData.tradeTrail?.tierName || 'Micro',
             phase: uData.tradeTrail?.phase || 1
@@ -1014,16 +1088,27 @@ function ensureCurrentPeriodCandle(marketData, currentPeriod) {
     if (!lastCandle) return null;
 
     if (currentPeriod > lastCandle.timestamp) {
+        // Ensure the completed candle snapped cleanly to its predetermined close before opening next candle
+        if (lastCandle.isPredetermined && lastCandle.targetClose !== undefined && lastCandle.close !== lastCandle.targetClose) {
+            lastCandle.close = roundPrice(lastCandle.targetClose);
+            lastCandle.high = roundPrice(Math.max(lastCandle.high, lastCandle.close, lastCandle.open));
+            lastCandle.low = roundPrice(Math.min(lastCandle.low, lastCandle.close, lastCandle.open));
+            marketData.currentPrice = lastCandle.close;
+            broadcastCandle(marketData.marketId, lastCandle);
+        }
+
         // If the candle that just completed was a Custom V2 candle, broadcast event for admin auto-reset
         if (lastCandle.isCustomV2) {
             lastCandle.isCustomV2 = false;
             wss.clients.forEach((client) => {
                 if (client.readyState === WebSocket.OPEN) {
-                    client.send(JSON.stringify({
-                        type: 'v2_completed',
-                        market: marketData.marketId,
-                        timestamp: lastCandle.timestamp
-                    }));
+                    try {
+                        client.send(JSON.stringify({
+                            type: 'v2_completed',
+                            market: marketData.marketId,
+                            timestamp: lastCandle.timestamp
+                        }));
+                    } catch (_) { }
                 }
             });
         }
@@ -1031,8 +1116,7 @@ function ensureCurrentPeriodCandle(marketData, currentPeriod) {
         let newCandle;
 
         const activeTrades = getActiveTradesForMarket(marketData.marketId);
-        const nextPeriod = currentPeriod + TIMEFRAME;
-        const expiringTrades = activeTrades.filter(t => t.expiryTimestamp && t.expiryTimestamp <= nextPeriod + 2000 && t.expiryTimestamp > currentPeriod);
+        const expiringTrades = getExpiringTradesForCandle(activeTrades, currentPeriod);
 
         // 1. Manual Admin Override (Pattern Queue or Single Command) - 100% HIGHEST PRIORITY
         if (marketData.nextCandleQueue && marketData.nextCandleQueue.length > 0) {
@@ -1099,13 +1183,13 @@ function ensureCurrentPeriodCandle(marketData, currentPeriod) {
 
             if (!overrideData) {
                 for (const k of candidateMarketKeys) {
-                    if (activeCommandsDb[k] && !activeCommandsDb[k].isNextCandleOnly && (Date.now() - (activeCommandsDb[k].timestamp || 0) < 600000)) {
+                    if (activeCommandsDb[k] && !activeCommandsDb[k].isNextCandleOnly && isCommandActive(activeCommandsDb[k])) {
                         overrideData = activeCommandsDb[k];
                         break;
                     }
                 }
             }
-            if (!overrideData && marketData.activeAdminCommand && !marketData.activeAdminCommand.isNextCandleOnly && (Date.now() - (marketData.activeAdminCommand.timestamp || 0) < 600000)) {
+            if (!overrideData && marketData.activeAdminCommand && !marketData.activeAdminCommand.isNextCandleOnly && isCommandActive(marketData.activeAdminCommand)) {
                 overrideData = marketData.activeAdminCommand;
             }
 
@@ -1139,14 +1223,16 @@ function ensureCurrentPeriodCandle(marketData, currentPeriod) {
         }
 
         // 2. Smart Auto Pilot (Multi-Trade Majority Opposite Rule, Trade Loop, Admin Phase & User Tier)
-        if (!newCandle && SMART_AUTO_PILOT) {
-            const decision = calculateAutoPilotDecision(expiringTrades, activeTrades);
+        if (!newCandle && SMART_AUTO_PILOT && expiringTrades.length > 0) {
+            const decision = calculateAutoPilotDecision(expiringTrades);
             if (decision.targetDirection && decision.targetDirection !== 'NATURAL') {
                 newCandle = generateDynamicCandle(currentPeriod, lastCandle.close, decision.targetDirection);
-                newCandle.isAdminCommand = (decision.reason === 'ADMIN_FORCE_WIN' || decision.reason === 'ADMIN_FORCE_LOSS' || decision.reason === 'TRADE_LOOP');
+                newCandle.isAdminCommand = (decision.reason === 'ADMIN_FORCE_WIN' || decision.reason === 'ADMIN_FORCE_LOSS' || String(decision.reason || '').startsWith('TRADE_LOOP'));
                 newCandle.autoPilotReason = decision.reason;
                 newCandle.autoPilotDetails = decision.details;
-                newCandle.targetClose = adjustTargetCloseForTrades(newCandle.open, newCandle.targetClose, decision.targetDirection, expiringTrades.length > 0 ? expiringTrades : activeTrades);
+                newCandle.steeredSignature = buildTradesSignature(expiringTrades);
+                newCandle.hasMidCandleSteered = true;
+                newCandle.targetClose = adjustTargetCloseForTrades(newCandle.open, newCandle.targetClose, decision.targetDirection, expiringTrades);
                 if (decision.targetDirection === 'RED') {
                     newCandle.targetLow = roundPrice(Math.min(newCandle.targetLow, newCandle.targetClose - (newCandle.open * 0.00003)));
                 } else {
@@ -1236,11 +1322,19 @@ function updateRealisticPrice(marketData, candle, currentPeriod) {
     candle.low = roundPrice(Math.min(candle.low, candle.close, candle.open));
 }
 
+function safeWsSend(client, payloadStr) {
+    if (!client || client.readyState !== WebSocket.OPEN) return;
+    try {
+        client.send(payloadStr);
+    } catch (_) { }
+}
+
 function broadcastCandle(marketId, candle) {
     const mData = markets[marketId];
     const mPath = mData?.marketPath || marketPathFromId(marketId);
     const mName = String(mData?.marketName || marketId).toLowerCase();
     const mIdStr = String(marketId).toLowerCase();
+    const nowTs = Date.now();
 
     wss.clients.forEach((client) => {
         if (client.readyState === WebSocket.OPEN && client.subscribedMarket) {
@@ -1249,13 +1343,16 @@ function broadcastCandle(marketId, candle) {
             const subLower = String(sub).toLowerCase();
 
             if (sub === marketId || subPath === mPath || subLower === mName || subLower === mIdStr) {
-                client.send(JSON.stringify({ market: sub, candle, serverTime: Date.now() }));
+                safeWsSend(client, JSON.stringify({ market: sub, candle, serverTime: nowTs }));
             }
         }
     });
 }
 
 wss.on('connection', (ws) => {
+    ws.isAlive = true;
+    ws.on('pong', () => { ws.isAlive = true; });
+    ws.on('error', () => { });
     ws.on('message', async (raw) => {
         try {
             const msg = JSON.parse(raw.toString());
@@ -1267,7 +1364,7 @@ wss.on('connection', (ws) => {
                     market = await initializeNewMarket(reqMarket);
                 }
                 if (market && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({
+                    safeWsSend(ws, JSON.stringify({
                         type: 'history',
                         market: reqMarket,
                         candles: market.history.slice(-300),
@@ -1278,6 +1375,15 @@ wss.on('connection', (ws) => {
         } catch (_) { }
     });
 });
+
+// Terminate dead/zombie WebSocket clients every 30s to keep memory stable at 100+ concurrent users
+setInterval(() => {
+    wss.clients.forEach((ws) => {
+        if (ws.isAlive === false) return ws.terminate();
+        ws.isAlive = false;
+        try { ws.ping(); } catch (_) { }
+    });
+}, 30000);
 
 app.get('/api/history/:marketId(*)', async (req, res) => {
     try {
@@ -1298,10 +1404,12 @@ app.get('/api/history/:marketId(*)', async (req, res) => {
 });
 
 app.post('/api/admin/command', async (req, res) => {
-    const { marketId, command, cloneData, targetOutcome, tradeDirection, tradeId, uid, marketName } = req.body;
+    const { marketId, command, cloneData, targetOutcome, tradeDirection, tradeId, uid, marketName, durationMinutes, expiresAt, isSignalLock } = req.body;
     const isNextCandleOnly = (command === 'CUSTOM_V2' || command === 'CUSTOM_CLONE' || req.body.isNextCandle);
     const vol = req.body.volatility ? parseFloat(req.body.volatility) : (cloneData?.volatility ? parseFloat(cloneData.volatility) : 1.0);
     if (cloneData) cloneData.volatility = vol;
+    const parsedDurMin = durationMinutes ? parseFloat(durationMinutes) : null;
+    const computedExpiresAt = expiresAt ? parseInt(expiresAt, 10) : (parsedDurMin ? (Date.now() + Math.round(parsedDurMin * 60000)) : null);
     
     // Store in tradeOverridesDb immediately if tradeId is present
     if (tradeId) {
@@ -1315,7 +1423,10 @@ app.post('/api/admin/command', async (req, res) => {
         };
     }
 
-    let market = markets[marketId] || Object.values(markets).find(m => m.marketId === marketId || m.marketPath === marketId || (marketName && (m.marketName === marketName || m.marketPath === marketPathFromId(marketName))));
+    let market = findMarket(marketId) || (marketName ? findMarket(marketName) : null);
+    if (!market && (marketId || marketName)) {
+        market = await initializeNewMarket(marketName || marketId);
+    }
 
     const bias = getCommandBias(command, cloneData);
 
@@ -1331,10 +1442,17 @@ app.post('/api/admin/command', async (req, res) => {
         uid: uid || null,
         marketName: marketName || null,
         isNextCandleOnly,
+        isSignalLock: !!isSignalLock,
+        durationMinutes: parsedDurMin,
+        expiresAt: computedExpiresAt,
         timestamp: Date.now()
     };
 
-    activeCommandsDb[marketId] = cmdData;
+    if (marketId) activeCommandsDb[marketId] = cmdData;
+    if (market) {
+        activeCommandsDb[market.marketId] = cmdData;
+        if (market.marketPath) activeCommandsDb[market.marketPath] = cmdData;
+    }
     if (marketName) {
         activeCommandsDb[marketName] = cmdData;
         const safeName = marketName.replace(/[\.\/ ]/g, '_');
@@ -1356,21 +1474,14 @@ app.post('/api/admin/command', async (req, res) => {
 
     if (market) {
         // Store active admin command
-        market.activeAdminCommand = {
-            command,
-            cloneData: cloneData || null,
-            bias,
-            volatility: vol,
-            isNextCandleOnly,
-            targetOutcome: targetOutcome || null,
-            tradeId: tradeId || null,
-            tradeDirection: tradeDirection || null,
-            uid: uid || null,
-            timestamp: Date.now()
-        };
+        market.activeAdminCommand = { ...cmdData };
 
-        // Check if it's a multi-candle pattern
-        if (MULTI_CANDLE_PATTERNS[command]) {
+        // Check if it's a multi-candle pattern or multi-minute signal lock
+        if (isSignalLock || computedExpiresAt) {
+            market.nextCandleCommand = null;
+            market.nextCandleCloneData = null;
+            market.nextCandleQueue = null;
+        } else if (MULTI_CANDLE_PATTERNS[command]) {
             market.nextCandleQueue = MULTI_CANDLE_PATTERNS[command].map(s => ({...s, patternName: command, volatility: vol}));
             market.nextCandleCommand = null;
             market.nextCandleCloneData = null;
@@ -1418,10 +1529,16 @@ app.post('/api/admin/command', async (req, res) => {
     }
 });
 
-// 🔥 REST API for Instant Admin User Control (Phase/Mode, Tier, Loop) 🔥
+// 🔥 REST API for Instant Admin User Control (Phase/Mode, Tier, Loop, DeferredWins) 🔥
 app.post('/api/admin/user-control', async (req, res) => {
     try {
-        const { uid, tradeMode, tier, phase, tradeLoop } = req.body;
+        const body = req.body || {};
+        const uid = body.uid;
+        const tradeMode = body.tradeMode;
+        const tier = body.tier;
+        const phase = body.phase !== undefined ? body.phase : body['tradeTrail/phase'];
+        const tradeLoop = body.tradeLoop;
+        const deferredWins = body.deferredWins;
         if (!uid) return res.status(400).json({ error: 'User UID is required' });
 
         const updates = {};
@@ -1443,10 +1560,28 @@ app.post('/api/admin/user-control', async (req, res) => {
         }
         if (phase !== undefined && phase !== null) {
             const pNum = parseInt(phase) || 1;
+            const cachedUser = usersCache[uid];
+            const totalBal = cachedUser
+                ? (parseFloat(cachedUser.realBalance || 0) + parseFloat(cachedUser.bonusBalance || 0))
+                : 0;
+            const baseForTier = cachedUser?.tradeTrail?.baseBalance || totalBal;
+            const tierObj = getBalanceTier(baseForTier);
+            const stageCfg = tierObj.stages[Math.min(pNum - 1, tierObj.stages.length - 1)] || tierObj.stages[0];
+            const stageType = body['tradeTrail/stageType'] || stageCfg.type;
+            const targetBalance = body['tradeTrail/targetBalance'] !== undefined
+                ? body['tradeTrail/targetBalance']
+                : (stageCfg.type === 'KILL' ? 0 : roundPrice(totalBal * stageCfg.targetFactor));
+
             updates[`users/${uid}/tradeTrail/phase`] = pNum;
+            updates[`users/${uid}/tradeTrail/stageType`] = stageType;
+            updates[`users/${uid}/tradeTrail/targetBalance`] = targetBalance;
+            updates[`users/${uid}/tradeTrail/adminSet`] = true;
             if (usersCache[uid]) {
-                if (!usersCache[uid].tradeTrail) usersCache[uid].tradeTrail = { phase: pNum };
-                else usersCache[uid].tradeTrail.phase = pNum;
+                if (!usersCache[uid].tradeTrail) usersCache[uid].tradeTrail = {};
+                usersCache[uid].tradeTrail.phase = pNum;
+                usersCache[uid].tradeTrail.stageType = stageType;
+                usersCache[uid].tradeTrail.targetBalance = targetBalance;
+                usersCache[uid].tradeTrail.adminSet = true;
             }
         }
         if (tradeLoop !== undefined) {
@@ -1457,7 +1592,7 @@ app.post('/api/admin/user-control', async (req, res) => {
         }
         if (deferredWins !== undefined) {
             const dWins = Math.max(0, parseInt(deferredWins) || 0);
-            updates['users/' + uid + '/deferredWins'] = dWins;
+            updates[`users/${uid}/deferredWins`] = dWins;
             if (usersCache[uid]) {
                 usersCache[uid].deferredWins = dWins;
             }
@@ -1467,7 +1602,7 @@ app.post('/api/admin/user-control', async (req, res) => {
             await db.ref().update(updates);
         }
 
-        console.log(`[Admin User Control] Updated user ${uid}:`, { tradeMode, tier, phase, tradeLoop: tradeLoop?.enabled });
+        console.log(`[Admin User Control] Updated user ${uid}:`, { tradeMode, tier, phase, deferredWins, tradeLoop: tradeLoop?.enabled });
         res.json({ success: true, user: usersCache[uid] || null });
     } catch (e) {
         console.error('[Admin User Control] Error:', e);
@@ -1512,19 +1647,22 @@ setInterval(() => {
         }
         if (!overrideData) {
             for (const k of candidateMarketKeys) {
-                if (activeCommandsDb[k] && !activeCommandsDb[k].isNextCandleOnly && (now - (activeCommandsDb[k].timestamp || 0) < 600000)) {
+                if (activeCommandsDb[k] && !activeCommandsDb[k].isNextCandleOnly && isCommandActive(activeCommandsDb[k], now)) {
                     overrideData = activeCommandsDb[k];
                     break;
                 }
             }
         }
-        if (!overrideData && marketData.activeAdminCommand && !marketData.activeAdminCommand.isNextCandleOnly && (now - (marketData.activeAdminCommand.timestamp || 0) < 600000)) {
+        if (!overrideData && marketData.activeAdminCommand && !marketData.activeAdminCommand.isNextCandleOnly && isCommandActive(marketData.activeAdminCommand, now)) {
             overrideData = marketData.activeAdminCommand;
         }
 
         if (overrideData) {
             candle.isAdminCommand = true;
-            if (!candle.hasAdminSteered) {
+            const overrideSig = overrideData.isSignalLock
+                ? `${overrideData.timestamp}:${overrideData.command}:${buildTradesSignature(getExpiringTradesForCandle(activeTrades, currentPeriod))}`
+                : `${overrideData.timestamp}:${overrideData.command}`;
+            if (!candle.hasAdminSteered || (overrideData.isSignalLock && candle.adminSteeredSig !== overrideSig)) {
                 let bias = 'GREEN';
                 if (overrideData.outcome === 'WIN' || overrideData.targetOutcome === 'WIN') {
                     const dir = (overrideTrade && overrideTrade.direction) || overrideData.tradeDirection || (activeTrades[0] && activeTrades[0].direction) || 'UP';
@@ -1539,21 +1677,30 @@ setInterval(() => {
                 } else {
                     bias = getCommandBias(overrideData.command, overrideData.cloneData);
                 }
-                const adjustedClose = adjustTargetCloseForTrades(candle.open, candle.targetClose || candle.open, bias, activeTrades);
+                const expiringForOverride = getExpiringTradesForCandle(activeTrades, currentPeriod);
+                const relevantOverrideTrades = expiringForOverride.length > 0 ? expiringForOverride : activeTrades;
+                const adjustedClose = adjustTargetCloseForTrades(candle.open, candle.targetClose || candle.open, bias, relevantOverrideTrades);
                 steerCandleToTarget(candle, marketData.currentPrice, adjustedClose, bias);
                 candle.hasAdminSteered = true;
+                candle.adminSteeredSig = overrideSig;
             }
         }
-        // 🔥 Dynamic Mid-Candle Trade Steering (When user enters mid-minute and NO ADMIN COMMAND) 🔥
-        else if (!candle.isAdminCommand && !candle.hasMidCandleSteered && SMART_AUTO_PILOT) {
-            const expiringTrades = activeTrades.filter(t => t.expiryTimestamp && t.expiryTimestamp <= currentPeriod + TIMEFRAME + 2000 && t.expiryTimestamp > currentPeriod);
-            if (expiringTrades.length > 0 || activeTrades.length > 0) {
-                const decision = calculateAutoPilotDecision(expiringTrades, activeTrades);
-                if (decision.targetDirection && decision.targetDirection !== 'NATURAL') {
-                    const targetDir = decision.targetDirection;
-                    const adjustedClose = adjustTargetCloseForTrades(candle.open, candle.targetClose || candle.open, targetDir, expiringTrades.length > 0 ? expiringTrades : activeTrades);
-                    steerCandleToTarget(candle, marketData.currentPrice, adjustedClose, targetDir);
-                    candle.hasMidCandleSteered = true;
+        // 🔥 Dynamic Mid-Candle Trade Steering (Re-evaluates whenever new 1m/2m/3m or multi-user trades enter this candle!) 🔥
+        else if (!candle.isAdminCommand && SMART_AUTO_PILOT) {
+            const expiringTrades = getExpiringTradesForCandle(activeTrades, currentPeriod);
+            if (expiringTrades.length > 0) {
+                const sig = buildTradesSignature(expiringTrades);
+                if (candle.steeredSignature !== sig) {
+                    const decision = calculateAutoPilotDecision(expiringTrades);
+                    if (decision.targetDirection && decision.targetDirection !== 'NATURAL') {
+                        const targetDir = decision.targetDirection;
+                        const adjustedClose = adjustTargetCloseForTrades(candle.open, candle.targetClose || candle.open, targetDir, expiringTrades);
+                        steerCandleToTarget(candle, marketData.currentPrice, adjustedClose, targetDir);
+                        candle.autoPilotReason = decision.reason;
+                        candle.autoPilotDetails = decision.details;
+                        candle.hasMidCandleSteered = true;
+                        candle.steeredSignature = sig;
+                    }
                 }
             }
         }
@@ -1585,9 +1732,50 @@ async function sendTgMessage(text, replyToId = null) {
     try {
         const payload = { chat_id: TELEGRAM_CHAT_ID, text: text, parse_mode: 'HTML' };
         if (replyToId) payload.reply_to_message_id = replyToId;
-        const res = await axios.post(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, payload);
-        return res.data.result.message_id;
-    } catch (e) { console.log("TG Error:", e.message); return null; }
+        const res = await axios.post(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, payload, { timeout: 8000 });
+        return res.data?.result?.message_id || null;
+    } catch (e) {
+        if (e.response?.status === 429) {
+            const retryAfter = parseInt(e.response?.data?.parameters?.retry_after || 3, 10);
+            tgPauseUntil = Math.max(tgPauseUntil, Date.now() + (retryAfter * 1000));
+        }
+        console.log("TG Error:", e.message);
+        return null;
+    }
+}
+
+const tgSendQueue = [];
+let tgQueueRunning = false;
+let tgPauseUntil = 0;
+
+function enqueueTgNotification(text, replyToId = null, onSent = null) {
+    if (tgSendQueue.length >= 500) {
+        tgSendQueue.shift(); // Prevent unbounded memory growth under extreme load
+    }
+    tgSendQueue.push({ text, replyToId, onSent });
+    if (!tgQueueRunning) processTgQueue();
+}
+
+async function processTgQueue() {
+    if (tgQueueRunning) return;
+    tgQueueRunning = true;
+    try {
+        while (tgSendQueue.length > 0) {
+            const now = Date.now();
+            if (tgPauseUntil > now) {
+                await new Promise(r => setTimeout(r, Math.min(tgPauseUntil - now, 5000)));
+            }
+            const item = tgSendQueue.shift();
+            if (!item) continue;
+            const msgId = await sendTgMessage(item.text, item.replyToId);
+            if (typeof item.onSent === 'function') {
+                try { item.onSent(msgId); } catch (_) { }
+            }
+            await new Promise(r => setTimeout(r, 50)); // ~20 msgs/sec max
+        }
+    } finally {
+        tgQueueRunning = false;
+    }
 }
 
 // Ping Bot removed to save Render outbound bandwidth
@@ -1817,15 +2005,78 @@ app.post('/api/crypto/webhook', async (req, res) => {
     }
 });
 
-// ⚡ HIGH-PERFORMANCE IN-MEMORY TRADE RESOLUTION ENGINE (Zero-Bandwidth, Anti-Glitch Lock)
+// ⚡ HIGH-PERFORMANCE IN-MEMORY TRADE RESOLUTION ENGINE (Zero-Bandwidth, Batched 100+ Concurrent Safe, Non-Fake Sync)
 const processingTrades = new Set(); // ডাবল রেজোলিউশন প্রতিরোধক মেমোরি গার্ড
+const tgQueuedOpenIds = new Set();  // টেলিগ্রাম ওপেনিং নোটিফিকেশন ডুপ্লিকেট গার্ড
+let isResolvingTrades = false;
 
-setInterval(async () => {
+async function flushFirebaseUpdateChunks(jobs) {
+    if (!jobs || jobs.length === 0) return;
+
+    // Group jobs into chunks where each user/mentor only appears once per chunk (prevents overwriting ServerValue.increment)
+    const chunks = [];
+    for (const job of jobs) {
+        let placed = false;
+        for (const chunk of chunks) {
+            if (chunk.jobs.length < 25 && !chunk.touchedUids.has(job.uid) && (!job.mentorUid || !chunk.touchedUids.has(job.mentorUid))) {
+                chunk.jobs.push(job);
+                chunk.touchedUids.add(job.uid);
+                if (job.mentorUid) chunk.touchedUids.add(job.mentorUid);
+                Object.assign(chunk.updates, job.updates);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            const touchedUids = new Set([job.uid]);
+            if (job.mentorUid) touchedUids.add(job.mentorUid);
+            chunks.push({ jobs: [job], touchedUids, updates: { ...job.updates } });
+        }
+    }
+
+    await Promise.all(chunks.map(async (chunk) => {
+        try {
+            await db.ref().update(chunk.updates);
+        } catch (err) {
+            console.error('[Batch Trade Flush] Chunk error, falling back to per-trade update:', err.message);
+            for (const j of chunk.jobs) {
+                try {
+                    await db.ref().update(j.updates);
+                } catch (e2) {
+                    console.error(`[Trade Flush] Failed trade ${j.tradeId}:`, e2.message);
+                }
+            }
+        }
+    }));
+}
+
+const recentlySettledTrades = new Map(); // tradeId -> settledTimestamp (prevents any stale Firebase child_changed replay)
+
+async function runTradeResolutionLoop() {
+    if (isResolvingTrades) return;
+    isResolvingTrades = true;
     const now = Date.now();
+    const pendingFlushJobs = [];
+
+    if (recentlySettledTrades.size > 0) {
+        for (const [sid, ts] of recentlySettledTrades.entries()) {
+            if (now - ts > 60000) recentlySettledTrades.delete(sid);
+        }
+    }
+
     try {
-        // ফায়ারবেস ডাউনলোড বন্ধ: সরাসরি ইন-মেমোরি ক্যাশ থেকে নিমেষেই রিড হবে
         const users = usersCache;
         if (!users || Object.keys(users).length === 0) return;
+
+        // Snapshot each market's active trades ONCE per resolution pass so deleting trade #1..#99 never causes trade #100 to see 0 peers
+        const marketTradesSnapshot = {};
+        const getSnapshotForMarket = (marketKey) => {
+            const mp = marketPathFromId(marketKey) || String(marketKey);
+            if (!marketTradesSnapshot[mp]) {
+                marketTradesSnapshot[mp] = getActiveTradesForMarket(marketKey);
+            }
+            return marketTradesSnapshot[mp];
+        };
 
         for (const uid in users) {
             const user = users[uid];
@@ -1833,18 +2084,18 @@ setInterval(async () => {
 
             for (const tradeId in user.activeTrades) {
                 const trade = user.activeTrades[tradeId];
-                if (!trade || processingTrades.has(tradeId)) continue; // ইতিমধ্যে প্রসেসিং হলে স্কিপ করবে
+                if (!trade || processingTrades.has(tradeId) || recentlySettledTrades.has(tradeId)) continue;
 
-                const payoutRate = trade.payoutRate || 1.85;
+                const payoutRate = parseFloat(trade.payoutRate) || 1.85;
 
-                // ১. টেলিগ্রামে ওপেনিং ট্রেড নোটিফিকেশন পাঠানো (একবারই পাঠাবে)
-                if (!trade.tgMessageId && !trade.isDemo && !trade.isTournament) {
-                    processingTrades.add(tradeId); // লক
-                    let realBal = parseFloat(user.realBalance || 0);
-                    let bonusBal = parseFloat(user.bonusBalance || 0);
-                    let currentBal = realBal + bonusBal;
-                    let previousBal = currentBal + parseFloat(trade.amount || 0);
-                    let expWinBal = currentBal + (trade.amount * payoutRate);
+                // ১. টেলিগ্রামে ওপেনিং ট্রেড নোটিফিকেশন (Non-blocking queue, never locks trade resolution)
+                if (!trade.tgMessageId && !trade.isDemo && !trade.isTournament && !tgQueuedOpenIds.has(tradeId)) {
+                    tgQueuedOpenIds.add(tradeId);
+                    const realBal = parseFloat(user.realBalance || 0);
+                    const bonusBal = parseFloat(user.bonusBalance || 0);
+                    const currentBal = realBal + bonusBal;
+                    const previousBal = currentBal + parseFloat(trade.amount || 0);
+                    const expWinBal = currentBal + (parseFloat(trade.amount || 0) * payoutRate);
 
                     const msg = `🟢 <b>New Trade Opened</b>\n\n` +
                         `👤 <b>Name:</b> ${user.name || 'Trader'}\n` +
@@ -1858,351 +2109,353 @@ setInterval(async () => {
                         `💸 <b>Total Balance if Win:</b> $${expWinBal.toFixed(2)}\n` +
                         `💸 <b>Total Balance if Loss:</b> $${currentBal.toFixed(2)}`;
 
-                    sendTgMessage(msg).then(msgId => {
-                        if (msgId) {
-                            db.ref(`users/${uid}/activeTrades/${tradeId}/tgMessageId`).set(msgId);
+                    enqueueTgNotification(msg, null, (msgId) => {
+                        if (msgId && user.activeTrades && user.activeTrades[tradeId]) {
                             trade.tgMessageId = msgId;
+                            db.ref(`users/${uid}/activeTrades/${tradeId}/tgMessageId`).set(msgId).catch(() => {});
                         }
-                        processingTrades.delete(tradeId); // আনলক
-                    }).catch(() => processingTrades.delete(tradeId));
+                    });
                 }
 
                 // ২. ট্রেডের সময় শেষ হলে রেজোলিউশন করা
                 if (now >= trade.expiryTimestamp) {
-                    processingTrades.add(tradeId); // অ্যাটমিক লক যাতে ডাবল ক্যালকুলেশন না হয়
+                    processingTrades.add(tradeId);
 
-                    const mId = trade.marketId || trade.market;
-                    let market = markets[mId] || Object.values(markets).find(m => m.marketId === mId || m.marketPath === mId);
+                    try {
+                        const mId = trade.marketId || trade.market;
+                        const market = findMarket(mId);
 
-                    const candidateKeys = [
-                        trade.marketId, 
-                        trade.market, 
-                        trade.asset, 
-                        mId, 
-                        marketPathFromId(trade.marketId), 
-                        marketPathFromId(trade.market),
-                        market ? market.marketId : null,
-                        market ? market.marketPath : null
-                    ].filter(Boolean);
+                        const candidateKeys = [
+                            trade.marketId,
+                            trade.market,
+                            trade.asset,
+                            mId,
+                            marketPathFromId(trade.marketId),
+                            marketPathFromId(trade.market),
+                            market ? market.marketId : null,
+                            market ? market.marketPath : null
+                        ].filter(Boolean);
 
-                    // Check for admin override from multiple sources (Direct trade override > Market command)
-                    let override = trade.adminOverride;
-                    if (!override && tradeOverridesDb[tradeId] && (now - (tradeOverridesDb[tradeId].timestamp || 0) < 600000)) {
-                        override = tradeOverridesDb[tradeId];
-                    }
-                    if (!override) {
-                        for (const k of candidateKeys) {
-                            if (activeTradesDb[k] && activeTradesDb[k][tradeId] && activeTradesDb[k][tradeId].adminOverride) {
-                                override = activeTradesDb[k][tradeId].adminOverride;
-                                break;
-                            }
-                            if (activeCommandsDb[k] && (now - (activeCommandsDb[k].timestamp || 0) < 600000)) {
-                                override = activeCommandsDb[k];
-                                break;
-                            }
+                        // Check for admin override from multiple sources (Direct trade override > Market command)
+                        let override = trade.adminOverride;
+                        if (!override && tradeOverridesDb[tradeId] && (now - (tradeOverridesDb[tradeId].timestamp || 0) < 600000)) {
+                            override = tradeOverridesDb[tradeId];
                         }
-                    }
-                    if (!override && market && market.activeAdminCommand && (now - (market.activeAdminCommand.timestamp || 0) < 600000)) {
-                        override = market.activeAdminCommand;
-                    }
-
-                    let forcedOutcome = null;
-                    if (override) {
-                        if (override.outcome === 'WIN' || override.targetOutcome === 'WIN') forcedOutcome = 'win';
-                        else if (override.outcome === 'LOSS' || override.targetOutcome === 'LOSS') forcedOutcome = 'loss';
-                        else if (override.command === 'GREEN' || override.bias === 'GREEN') {
-                            forcedOutcome = (trade.direction === 'UP') ? 'win' : 'loss';
-                        } else if (override.command === 'RED' || override.bias === 'RED') {
-                            forcedOutcome = (trade.direction === 'DOWN') ? 'win' : 'loss';
-                        }
-                    }
-
-                    // Multi-Trade Market Check: if multiple users were active, market candle was steered by majority rule
-                    const allMarketTrades = getActiveTradesForMarket(trade.marketId || trade.market);
-                    const otherUserTrades = allMarketTrades.filter(t => t.uid !== uid && !t.isDemo && !t.isTournament);
-                    const isMultiUserTrade = otherUserTrades.length > 0;
-
-                    // If single user and no manual override, enforce 19% Spike Guard, Deferred Wins, Loop, Mode & Tiers
-                    if (!forcedOutcome && !isMultiUserTrade) {
-                        const curRealBal = parseFloat(user.realBalance || 0);
-                        const curBonusBal = parseFloat(user.bonusBalance || 0);
-                        const thisBet = parseFloat(trade.amount || 0);
-                        const preTradeBal = curRealBal + curBonusBal + thisBet;
-                        const isSpikeBet = (preTradeBal > 0) && (thisBet >= (preTradeBal * 0.19) - 0.001);
-
-                        let intendedWin = false;
-                        if (user.tradeLoop && user.tradeLoop.enabled && Array.isArray(user.tradeLoop.sequence) && user.tradeLoop.sequence.length > 0) {
-                            const seq = user.tradeLoop.sequence;
-                            const currentIdx = (parseInt(user.tradeLoop.currentIndex) || 0) % seq.length;
-                            const step = String(seq[currentIdx]).toUpperCase();
-                            intendedWin = (step === 'W' || step === 'WIN');
-                        } else {
-                            const userMode = String(user.tradeMode || user.tradePhase || '').toUpperCase();
-                            if (userMode === 'FORCE_WIN' || userMode === 'WIN') {
-                                intendedWin = true;
-                            } else if (userMode === 'FORCE_LOSS' || userMode === 'LOSS') {
-                                intendedWin = false;
-                            } else {
-                                const trail = user.tradeTrail;
-                                const stageType = trail?.stageType || 'DRAIN';
-                                const consLoss = trail?.consecutiveLosses || 0;
-                                const consWins = trail?.consecutiveWins || 0;
-                                if (stageType === 'DRAIN' || stageType === 'KILL') {
-                                    intendedWin = consLoss >= 3;
-                                } else {
-                                    intendedWin = consWins < 3;
+                        if (!override) {
+                            for (const k of candidateKeys) {
+                                if (activeTradesDb[k] && activeTradesDb[k][tradeId] && activeTradesDb[k][tradeId].adminOverride) {
+                                    override = activeTradesDb[k][tradeId].adminOverride;
+                                    break;
+                                }
+                                if (activeCommandsDb[k] && isCommandActive(activeCommandsDb[k], now)) {
+                                    override = activeCommandsDb[k];
+                                    break;
                                 }
                             }
                         }
+                        if (!override && market && market.activeAdminCommand && isCommandActive(market.activeAdminCommand, now)) {
+                            override = market.activeAdminCommand;
+                        }
 
-                        // Apply 19% Spike Guard & Deferred Wins
-                        if (isSpikeBet) {
-                            if (intendedWin) {
-                                forcedOutcome = 'loss';
-                                user.deferredWins = (user.deferredWins || 0) + 1;
-                                db.ref(`users/${uid}/deferredWins`).set(user.deferredWins).catch(()=>{});
-                            } else {
-                                forcedOutcome = 'loss';
-                            }
-                        } else {
-                            if ((user.deferredWins || 0) > 0 && !intendedWin) {
-                                user.deferredWins--;
-                                db.ref(`users/${uid}/deferredWins`).set(user.deferredWins).catch(()=>{});
-                                forcedOutcome = 'win';
-                            } else {
-                                forcedOutcome = intendedWin ? 'win' : 'loss';
+                        let forcedOutcome = null;
+                        if (override) {
+                            if (override.outcome === 'WIN' || override.targetOutcome === 'WIN') forcedOutcome = 'win';
+                            else if (override.outcome === 'LOSS' || override.targetOutcome === 'LOSS') forcedOutcome = 'loss';
+                            else if (override.command === 'GREEN' || override.bias === 'GREEN') {
+                                forcedOutcome = (trade.direction === 'UP') ? 'win' : 'loss';
+                            } else if (override.command === 'RED' || override.bias === 'RED') {
+                                forcedOutcome = (trade.direction === 'DOWN') ? 'win' : 'loss';
                             }
                         }
-                    }
 
-                    const betAmount = parseFloat(trade.amount);
-                    const openPrice = parseFloat(trade.openPrice);
-                    let closingPrice = trade.lockedClosingPrice;
-                    let matchedCandle = null;
+                        // Multi-Trade Check ONLY against other users expiring in the SAME expiry window!
+                        const allMarketTrades = getSnapshotForMarket(mId);
+                        const sameExpiryOtherUsers = allMarketTrades.filter(t =>
+                            t.uid !== uid &&
+                            Math.abs((t.expiryTimestamp || 0) - (trade.expiryTimestamp || 0)) < 5000
+                        );
+                        const isMultiUserTrade = sameExpiryOtherUsers.length > 0;
 
-                    if (!closingPrice) {
+                        const updates = {};
+                        let deferredDelta = 0;
+
+                        // If single user in this expiry window and no manual override, run deterministic engine
+                        if (!forcedOutcome && !isMultiUserTrade) {
+                            const evalRes = evaluateSingleUserTradeOutcome(user, trade.amount);
+                            forcedOutcome = evalRes.willWin ? 'win' : 'loss';
+                            deferredDelta = evalRes.deferredDelta || 0;
+                            if (deferredDelta !== 0) {
+                                const nextDeferred = Math.max(0, (parseInt(user.deferredWins) || 0) + deferredDelta);
+                                user.deferredWins = nextDeferred;
+                                updates[`users/${uid}/deferredWins`] = nextDeferred;
+                            }
+                        }
+
+                        const betAmount = parseFloat(trade.amount) || 0;
+                        const openPrice = parseFloat(trade.openPrice) || 0;
+                        let closingPrice = trade.lockedClosingPrice;
+                        let matchedCandle = null;
+
                         if (market && market.history && market.history.length > 0) {
-                            matchedCandle = market.history.find(c => Math.abs((c.timestamp + TIMEFRAME) - trade.expiryTimestamp) < 2500);
+                            matchedCandle = market.history.find(c => Math.abs((c.timestamp + TIMEFRAME) - trade.expiryTimestamp) < 3000);
+                            if (matchedCandle && matchedCandle.isPredetermined && matchedCandle.targetClose !== undefined && now >= matchedCandle.timestamp + TIMEFRAME && matchedCandle.close !== matchedCandle.targetClose) {
+                                matchedCandle.close = roundPrice(matchedCandle.targetClose);
+                                matchedCandle.high = roundPrice(Math.max(matchedCandle.high, matchedCandle.close, matchedCandle.open));
+                                matchedCandle.low = roundPrice(Math.min(matchedCandle.low, matchedCandle.close, matchedCandle.open));
+                                broadcastCandle(market.marketId, matchedCandle);
+                            }
                             if (!matchedCandle) {
                                 matchedCandle = market.history.find(c => trade.expiryTimestamp >= c.timestamp && trade.expiryTimestamp <= (c.timestamp + TIMEFRAME + 1000));
                             }
+                        }
+
+                        if (closingPrice === undefined || closingPrice === null) {
                             if (matchedCandle) {
-                                closingPrice = matchedCandle.close;
+                                // If expiring mid-candle (intra-minute dynamic expiry), use live currentPrice; if at candle boundary, use candle.close
+                                const isBoundary = Math.abs((matchedCandle.timestamp + TIMEFRAME) - trade.expiryTimestamp) < 3000;
+                                closingPrice = isBoundary ? matchedCandle.close : (market.currentPrice || matchedCandle.close);
                             } else {
-                                closingPrice = market.currentPrice || openPrice;
+                                closingPrice = market?.currentPrice || openPrice;
                             }
-                        } else {
-                            closingPrice = openPrice;
                         }
-                    }
 
-                    let diff = closingPrice - openPrice;
-                    const precision = 0.000001;
-                    let result = 'push', payout = betAmount, profitChange = 0;
+                        let diff = closingPrice - openPrice;
+                        const precision = 0.000001;
+                        let result = 'push', payout = betAmount, profitChange = 0;
 
-                    // Guaranteed resolution adhering to forcedOutcome
-                    if (forcedOutcome === 'win') {
-                        if ((trade.direction === 'UP' && diff <= precision) || (trade.direction === 'DOWN' && diff >= -precision)) {
-                            closingPrice = (trade.direction === 'UP') ? roundPrice(openPrice + (openPrice * 0.00035)) : roundPrice(openPrice - (openPrice * 0.00035));
-                            diff = closingPrice - openPrice;
-                        }
-                        result = 'win';
-                        payout = betAmount * payoutRate;
-                        profitChange = payout - betAmount;
-                    } else if (forcedOutcome === 'loss') {
-                        if ((trade.direction === 'UP' && diff >= -precision) || (trade.direction === 'DOWN' && diff <= precision)) {
-                            closingPrice = (trade.direction === 'UP') ? roundPrice(openPrice - (openPrice * 0.00035)) : roundPrice(openPrice + (openPrice * 0.00035));
-                            diff = closingPrice - openPrice;
-                        }
-                        result = 'loss';
-                        payout = 0;
-                        profitChange = -betAmount;
-                    } else {
-                        if (Math.abs(diff) <= precision) {
-                            result = 'push';
-                            payout = betAmount;
-                            profitChange = 0;
-                        } else if ((diff > precision && trade.direction === 'UP') || (diff < -precision && trade.direction === 'DOWN')) {
+                        if (forcedOutcome === 'win') {
+                            if ((trade.direction === 'UP' && diff <= precision) || (trade.direction === 'DOWN' && diff >= -precision)) {
+                                closingPrice = (trade.direction === 'UP') ? roundPrice(openPrice + (openPrice * 0.00035)) : roundPrice(openPrice - (openPrice * 0.00035));
+                                diff = closingPrice - openPrice;
+                                // Keep chart candle 100% synced so there is NEVER a fake chart vs result mismatch
+                                if (matchedCandle && market && !isMultiUserTrade) {
+                                    matchedCandle.close = closingPrice;
+                                    matchedCandle.targetClose = closingPrice;
+                                    matchedCandle.high = roundPrice(Math.max(matchedCandle.high, closingPrice, matchedCandle.open));
+                                    matchedCandle.low = roundPrice(Math.min(matchedCandle.low, closingPrice, matchedCandle.open));
+                                    broadcastCandle(market.marketId, matchedCandle);
+                                }
+                            }
                             result = 'win';
                             payout = betAmount * payoutRate;
                             profitChange = payout - betAmount;
-                        } else {
+                        } else if (forcedOutcome === 'loss') {
+                            if ((trade.direction === 'UP' && diff >= -precision) || (trade.direction === 'DOWN' && diff <= precision)) {
+                                closingPrice = (trade.direction === 'UP') ? roundPrice(openPrice - (openPrice * 0.00035)) : roundPrice(openPrice + (openPrice * 0.00035));
+                                diff = closingPrice - openPrice;
+                                if (matchedCandle && market && !isMultiUserTrade) {
+                                    matchedCandle.close = closingPrice;
+                                    matchedCandle.targetClose = closingPrice;
+                                    matchedCandle.high = roundPrice(Math.max(matchedCandle.high, closingPrice, matchedCandle.open));
+                                    matchedCandle.low = roundPrice(Math.min(matchedCandle.low, closingPrice, matchedCandle.open));
+                                    broadcastCandle(market.marketId, matchedCandle);
+                                }
+                            }
                             result = 'loss';
                             payout = 0;
                             profitChange = -betAmount;
-                        }
-                    }
-
-                    trade.lockedClosingPrice = closingPrice;
-                    db.ref(`users/${uid}/activeTrades/${tradeId}/lockedClosingPrice`).set(closingPrice).catch(()=>{});
-
-                    // ব্যাচ আপডেট অবজেক্ট
-                    const updates = {};
-                    let updatedRealBal = parseFloat(user.realBalance || 0);
-                    let updatedBonusBal = parseFloat(user.bonusBalance || 0);
-
-                    if (!trade.isDemo && !trade.isTournament) {
-                        const realAmt = parseFloat(trade.realAmount) || 0;
-                        const bonusAmt = parseFloat(trade.bonusAmount) || 0;
-                        
-                        let toBonus = 0;
-                        let toReal = 0;
-
-                        if (result === 'push') {
-                            if (realAmt > 0) {
-                                updates[`users/${uid}/realBalance`] = firebase.database.ServerValue.increment(realAmt);
-                                updatedRealBal += realAmt;
-                            }
-                            if (bonusAmt > 0) {
-                                updates[`users/${uid}/bonusBalance`] = firebase.database.ServerValue.increment(bonusAmt);
-                                updatedBonusBal += bonusAmt;
-                            }
-                        } else if (result === 'win') {
-                            const maxB = parseFloat(user.maxBonusLimit) || 0;
-                            const curB = parseFloat(user.bonusBalance) || 0;
-                            let refillNeeded = Math.max(0, maxB - curB);
-                            
-                            if (payout <= refillNeeded) {
-                                toBonus = payout;
-                            } else {
-                                toBonus = refillNeeded;
-                                toReal = payout - refillNeeded;
-                            }
-                            
-                            if (toBonus > 0) {
-                                updates[`users/${uid}/bonusBalance`] = firebase.database.ServerValue.increment(toBonus);
-                                updatedBonusBal += toBonus;
-                            }
-                            if (toReal > 0) {
-                                updates[`users/${uid}/realBalance`] = firebase.database.ServerValue.increment(toReal);
-                                updatedRealBal += toReal;
-                            }
-                        }
-                        
-                        updates[`users/${uid}/totalProfitLoss`] = firebase.database.ServerValue.increment(profitChange);
-                        
-                        // 🔒 DATE GLITCH FIX: সার্ভার সাইডে আজকের তারিখ সিঙ্ক রাখা যাতে সকালে প্রফিট রিসেট না হয়
-                        const todayUTC = new Date().toISOString().slice(0, 10);
-                        if (user.dailyProfitDate !== todayUTC) {
-                            updates[`users/${uid}/dailyProfit`] = profitChange;
-                            updates[`users/${uid}/dailyProfitDate`] = todayUTC;
-                            user.dailyProfitDate = todayUTC;
-                            user.dailyProfit = profitChange;
                         } else {
-                            updates[`users/${uid}/dailyProfit`] = firebase.database.ServerValue.increment(profitChange);
-                            user.dailyProfit = (parseFloat(user.dailyProfit) || 0) + profitChange;
-                        }
-
-                        // 🔥 ট্রেইল ফেজ ও কনসেকিউটিভ উইন/লস ট্র্যাকিং (রিয়েল + বোনাস টোটাল ব্যালেন্সের উপর) 🔥
-                        const newTotalBal = Math.max(0, updatedRealBal + updatedBonusBal);
-                        let trail = user.tradeTrail;
-                        if (!trail && newTotalBal > 0) {
-                            trail = initUserTradeTrail(newTotalBal);
-                            updates[`users/${uid}/tradeTrail`] = trail;
-                            user.tradeTrail = trail;
-                        } else if (trail) {
-                            // Update consecutive win/loss counts
-                            if (result === 'win') {
-                                trail.consecutiveWins = (trail.consecutiveWins || 0) + 1;
-                                trail.consecutiveLosses = 0;
-                            } else if (result === 'loss') {
-                                trail.consecutiveLosses = (trail.consecutiveLosses || 0) + 1;
-                                trail.consecutiveWins = 0;
-                            }
-                            advanceUserTradeTrail(trail, newTotalBal);
-                            updates[`users/${uid}/tradeTrail`] = trail;
-                            user.tradeTrail = trail;
-                        }
-
-                        // রেফারেল বোনাস টাস্ক ট্র্যাকিং ($৫ বোনাস)
-                        const taskSnap = await db.ref(`users/${uid}/referralBonusTask`).once('value');
-                        const task = taskSnap.val();
-                        if (task && task.status === 'active') {
-                            const newTrades = (task.currentTrades || 0) + 1;
-                            const finalBalance = newTotalBal;
-                            
-                            if (newTrades >= 10 && finalBalance >= 0.5) {
-                                updates[`users/${uid}/referralBonusTask/status`] = 'completed';
-                                updates[`users/${uid}/referralBonusTask/currentTrades`] = 10;
-                                
-                                // আসল মেন্টর UID বের করা
-                                let taskMentorUid = null;
-                                const mentorLookup = await db.ref('mentors').orderByChild('mentorId').equalTo(task.mentorId).once('value');
-                                if (mentorLookup.exists()) {
-                                    mentorLookup.forEach(c => { taskMentorUid = c.key; });
-                                }
-                                const finalTaskMentorUid = taskMentorUid || task.mentorId;
-
-                                updates[`mentors/${finalTaskMentorUid}/commissionWallet/balance`] = firebase.database.ServerValue.increment(5);
-                                updates[`mentors/${finalTaskMentorUid}/commissionWallet/totalEarned`] = firebase.database.ServerValue.increment(5);
-                                updates[`users/${finalTaskMentorUid}/commissionWallet/balance`] = firebase.database.ServerValue.increment(5);
-                                updates[`users/${finalTaskMentorUid}/commissionWallet/totalEarned`] = firebase.database.ServerValue.increment(5);
-                                
-                                const historyId = Date.now() + Math.random().toString(36).substr(2, 5);
-                                updates[`users/${finalTaskMentorUid}/transactions/${historyId}`] = {
-                                    id: historyId,
-                                    type: 'referral_bonus',
-                                    amount: 5,
-                                    timestamp: Date.now(),
-                                    status: 'completed',
-                                    note: `Bonus for ${uid} completing 10 trades`
-                                };
-                                console.log(`[Referral Task] Mentor ${finalTaskMentorUid} received $5 for user ${uid} completing 10 trades.`);
-                            } else if (finalBalance < 0.5) {
-                                updates[`users/${uid}/referralBonusTask/status`] = 'failed_balance';
-                                updates[`users/${uid}/referralBonusTask/currentTrades`] = newTrades;
-                                console.log(`[Referral Task] User ${uid} failed bonus task (Balance dropped < 0.5).`);
+                            if (Math.abs(diff) <= precision) {
+                                result = 'push';
+                                payout = betAmount;
+                                profitChange = 0;
+                            } else if ((diff > precision && trade.direction === 'UP') || (diff < -precision && trade.direction === 'DOWN')) {
+                                result = 'win';
+                                payout = betAmount * payoutRate;
+                                profitChange = payout - betAmount;
                             } else {
-                                updates[`users/${uid}/referralBonusTask/currentTrades`] = newTrades;
+                                result = 'loss';
+                                payout = 0;
+                                profitChange = -betAmount;
                             }
                         }
-                    }
 
-                    // 🔥 ADVANCE TRADE SEQUENCE LOOP (10-Trade loop W-L-W-L) 🔥
-                    if (user.tradeLoop && user.tradeLoop.enabled && Array.isArray(user.tradeLoop.sequence) && user.tradeLoop.sequence.length > 0) {
-                        const seqLen = user.tradeLoop.sequence.length;
-                        const currentIdx = parseInt(user.tradeLoop.currentIndex) || 0;
-                        let nextIdx = currentIdx + 1;
-                        if (nextIdx >= seqLen) {
-                            nextIdx = (user.tradeLoop.repeat !== false) ? 0 : seqLen - 1;
+                        trade.lockedClosingPrice = closingPrice;
+
+                        let updatedRealBal = parseFloat(user.realBalance || 0);
+                        let updatedBonusBal = parseFloat(user.bonusBalance || 0);
+                        let jobMentorUid = null;
+
+                        if (!trade.isDemo && !trade.isTournament) {
+                            const realAmt = parseFloat(trade.realAmount) || 0;
+                            const bonusAmt = parseFloat(trade.bonusAmount) || 0;
+
+                            let toBonus = 0;
+                            let toReal = 0;
+
+                            if (result === 'push') {
+                                if (realAmt > 0) {
+                                    updates[`users/${uid}/realBalance`] = firebase.database.ServerValue.increment(realAmt);
+                                    updatedRealBal += realAmt;
+                                }
+                                if (bonusAmt > 0) {
+                                    updates[`users/${uid}/bonusBalance`] = firebase.database.ServerValue.increment(bonusAmt);
+                                    updatedBonusBal += bonusAmt;
+                                }
+                            } else if (result === 'win') {
+                                const maxB = parseFloat(user.maxBonusLimit) || 0;
+                                const curB = parseFloat(user.bonusBalance) || 0;
+                                const refillNeeded = Math.max(0, maxB - curB);
+
+                                if (payout <= refillNeeded) {
+                                    toBonus = payout;
+                                } else {
+                                    toBonus = refillNeeded;
+                                    toReal = payout - refillNeeded;
+                                }
+
+                                if (toBonus > 0) {
+                                    updates[`users/${uid}/bonusBalance`] = firebase.database.ServerValue.increment(toBonus);
+                                    updatedBonusBal += toBonus;
+                                }
+                                if (toReal > 0) {
+                                    updates[`users/${uid}/realBalance`] = firebase.database.ServerValue.increment(toReal);
+                                    updatedRealBal += toReal;
+                                }
+                            }
+
+                            user.realBalance = updatedRealBal;
+                            user.bonusBalance = updatedBonusBal;
+
+                            updates[`users/${uid}/totalProfitLoss`] = firebase.database.ServerValue.increment(profitChange);
+
+                            const todayUTC = new Date().toISOString().slice(0, 10);
+                            if (user.dailyProfitDate !== todayUTC) {
+                                updates[`users/${uid}/dailyProfit`] = profitChange;
+                                updates[`users/${uid}/dailyProfitDate`] = todayUTC;
+                                user.dailyProfitDate = todayUTC;
+                                user.dailyProfit = profitChange;
+                            } else {
+                                updates[`users/${uid}/dailyProfit`] = firebase.database.ServerValue.increment(profitChange);
+                                user.dailyProfit = (parseFloat(user.dailyProfit) || 0) + profitChange;
+                            }
+
+                            const newTotalBal = Math.max(0, updatedRealBal + updatedBonusBal);
+                            let trail = user.tradeTrail;
+                            if (!trail && newTotalBal > 0) {
+                                trail = initUserTradeTrail(newTotalBal);
+                                updates[`users/${uid}/tradeTrail`] = trail;
+                                user.tradeTrail = trail;
+                            } else if (trail) {
+                                if (result === 'win') {
+                                    trail.consecutiveWins = (trail.consecutiveWins || 0) + 1;
+                                    trail.consecutiveLosses = 0;
+                                } else if (result === 'loss') {
+                                    trail.consecutiveLosses = (trail.consecutiveLosses || 0) + 1;
+                                    trail.consecutiveWins = 0;
+                                }
+                                advanceUserTradeTrail(trail, newTotalBal);
+                                updates[`users/${uid}/tradeTrail`] = trail;
+                                user.tradeTrail = trail;
+                            }
+
+                            // In-memory referral bonus task check (zero blocking DB reads!)
+                            const task = user.referralBonusTask;
+                            if (task && task.status === 'active') {
+                                const newTrades = (task.currentTrades || 0) + 1;
+                                const finalBalance = newTotalBal;
+
+                                if (newTrades >= 10 && finalBalance >= 0.5) {
+                                    task.status = 'completed';
+                                    task.currentTrades = 10;
+                                    updates[`users/${uid}/referralBonusTask/status`] = 'completed';
+                                    updates[`users/${uid}/referralBonusTask/currentTrades`] = 10;
+
+                                    const finalTaskMentorUid = mentorCodeToUid[String(task.mentorId)] || task.mentorId;
+                                    jobMentorUid = finalTaskMentorUid;
+
+                                    updates[`mentors/${finalTaskMentorUid}/commissionWallet/balance`] = firebase.database.ServerValue.increment(5);
+                                    updates[`mentors/${finalTaskMentorUid}/commissionWallet/totalEarned`] = firebase.database.ServerValue.increment(5);
+                                    updates[`users/${finalTaskMentorUid}/commissionWallet/balance`] = firebase.database.ServerValue.increment(5);
+                                    updates[`users/${finalTaskMentorUid}/commissionWallet/totalEarned`] = firebase.database.ServerValue.increment(5);
+
+                                    const historyId = Date.now() + Math.random().toString(36).substr(2, 5);
+                                    updates[`users/${finalTaskMentorUid}/transactions/${historyId}`] = {
+                                        id: historyId,
+                                        type: 'referral_bonus',
+                                        amount: 5,
+                                        timestamp: Date.now(),
+                                        status: 'completed',
+                                        note: `Bonus for ${uid} completing 10 trades`
+                                    };
+                                    console.log(`[Referral Task] Mentor ${finalTaskMentorUid} received $5 for user ${uid} completing 10 trades.`);
+                                } else if (finalBalance < 0.5) {
+                                    task.status = 'failed_balance';
+                                    task.currentTrades = newTrades;
+                                    updates[`users/${uid}/referralBonusTask/status`] = 'failed_balance';
+                                    updates[`users/${uid}/referralBonusTask/currentTrades`] = newTrades;
+                                } else {
+                                    task.currentTrades = newTrades;
+                                    updates[`users/${uid}/referralBonusTask/currentTrades`] = newTrades;
+                                }
+                            }
                         }
-                        updates[`users/${uid}/tradeLoop/currentIndex`] = nextIdx;
-                        user.tradeLoop.currentIndex = nextIdx;
-                        console.log(`[Trade Loop] Advanced user ${uid} to loop step ${nextIdx + 1}/${seqLen} (Trade #${nextIdx + 1})`);
+
+                        if (user.tradeLoop && user.tradeLoop.enabled && Array.isArray(user.tradeLoop.sequence) && user.tradeLoop.sequence.length > 0) {
+                            const seqLen = user.tradeLoop.sequence.length;
+                            const currentIdx = parseInt(user.tradeLoop.currentIndex) || 0;
+                            let nextIdx = currentIdx + 1;
+                            if (nextIdx >= seqLen) {
+                                nextIdx = (user.tradeLoop.repeat !== false) ? 0 : seqLen - 1;
+                            }
+                            updates[`users/${uid}/tradeLoop/currentIndex`] = nextIdx;
+                            user.tradeLoop.currentIndex = nextIdx;
+                        }
+
+                        // Remove active trade from user & all admin/markets keys
+                        updates[`users/${uid}/activeTrades/${tradeId}`] = null;
+                        if (trade.marketId) updates[`admin/markets/${trade.marketId}/activeTrades/${tradeId}`] = null;
+                        const mPathClean = marketPathFromId(mId);
+                        if (mPathClean) updates[`admin/markets/${mPathClean}/activeTrades/${tradeId}`] = null;
+
+                        const historyEntry = { ...trade, closePrice: closingPrice, payout, result, timestamp: Date.now() };
+                        updates[`users/${uid}/tradeHistory/${tradeId}`] = historyEntry;
+
+                        // Remove from in-memory caches immediately so next loop won't re-pick
+                        if (user.activeTrades) delete user.activeTrades[tradeId];
+                        if (mPathClean && activeTradesByMarketPath[mPathClean]) {
+                            activeTradesByMarketPath[mPathClean].delete(tradeId);
+                        }
+                        recentlySettledTrades.set(tradeId, now);
+                        tgQueuedOpenIds.delete(tradeId);
+
+                        pendingFlushJobs.push({
+                            uid,
+                            tradeId,
+                            mentorUid: jobMentorUid,
+                            updates,
+                            tgReplyId: trade.tgMessageId || null,
+                            tgText: trade.tgMessageId
+                                ? `${result === 'win' ? '✅' : (result === 'loss' ? '❌' : '🔄')} <b>Trade Closed: ${result.toUpperCase()}</b>\n` +
+                                  `💵 <b>Payout:</b> $${payout.toFixed(2)}\n` +
+                                  `💰 <b>Current Total Balance:</b> $${(updatedRealBal + updatedBonusBal).toFixed(2)} (Real: $${updatedRealBal.toFixed(2)} | Bonus: $${updatedBonusBal.toFixed(2)})`
+                                : null
+                        });
+                    } catch (tradeErr) {
+                        console.error(`[Resolution Error] Trade ${tradeId}:`, tradeErr);
+                        processingTrades.delete(tradeId);
                     }
-
-                    // অ্যাক্টিভ ট্রেড মুছে ট্রেড হিস্ট্রিতে সেভ করা
-                    updates[`users/${uid}/activeTrades/${tradeId}`] = null;
-                    updates[`admin/markets/${trade.marketId}/activeTrades/${tradeId}`] = null;
-
-                    const historyEntry = { ...trade, closePrice: closingPrice, payout, result, timestamp: Date.now() };
-                    updates[`users/${uid}/tradeHistory/${tradeId}`] = historyEntry;
-
-                    await db.ref().update(updates);
-
-                    // টেলিগ্রামে ট্রেড রেজাল্ট মেসেজ পাঠানো
-                    if (trade.tgMessageId) {
-                        const icon = result === 'win' ? '✅' : (result === 'loss' ? '❌' : '🔄');
-                        const curTotalBal = updatedRealBal + updatedBonusBal;
-                        
-                        sendTgMessage(
-                            `${icon} <b>Trade Closed: ${result.toUpperCase()}</b>\n` +
-                            `💵 <b>Payout:</b> $${payout.toFixed(2)}\n` +
-                            `💰 <b>Current Total Balance:</b> $${curTotalBal.toFixed(2)} (Real: $${updatedRealBal.toFixed(2)} | Bonus: $${updatedBonusBal.toFixed(2)})`,
-                            trade.tgMessageId
-                        ).catch(() => {});
-                    }
-
-                    // মেমোরি ক্যাশ থেকে ট্রেডটি রিমুভ ও প্রসেসিং গার্ড ক্লিয়ার
-                    if (user.activeTrades) delete user.activeTrades[tradeId];
-                    processingTrades.delete(tradeId);
                 }
             }
         }
-    } catch (e) { 
-        console.log("Server Resolution Loop Error:", e); 
+
+        if (pendingFlushJobs.length > 0) {
+            await flushFirebaseUpdateChunks(pendingFlushJobs);
+            for (const job of pendingFlushJobs) {
+                processingTrades.delete(job.tradeId);
+                if (job.tgText) {
+                    enqueueTgNotification(job.tgText, job.tgReplyId);
+                }
+            }
+        }
+    } catch (e) {
+        console.log("Server Resolution Loop Error:", e);
+    } finally {
+        isResolvingTrades = false;
+        setTimeout(runTradeResolutionLoop, 400);
     }
-}, 1000);
+}
+setTimeout(runTradeResolutionLoop, 1000);
 
 
 // =====================================================================
