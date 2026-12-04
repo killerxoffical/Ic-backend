@@ -1913,21 +1913,32 @@ app.post('/api/crypto/webhook', async (req, res) => {
                 const userSnap = await db.ref(`users/${userId}`).once('value');
                 const userData = userSnap.val() || {};
 
+                const updates = {};
+
                 // ১. প্রোমো কোড বোনাস ক্যালকুলেশন
                 let bonusAmount = 0;
                 if (order.promoCode) {
                     const promoSnap = await db.ref(`admin/promo_codes/${order.promoCode}`).once('value');
                     const promo = promoSnap.val();
                     if (promo && promo.status === 'active' && finalAmount >= (promo.minDeposit || 10)) {
-                        bonusAmount = parseFloat((finalAmount * (promo.bonusPercentage / 100)).toFixed(2));
-                        if (promo.maxBonus) {
-                            bonusAmount = Math.min(bonusAmount, promo.maxBonus);
+                        let isValidPromo = true;
+                        if (promo.isFirstDepositOnly) {
+                            const depCount = (userData.taskProgress && userData.taskProgress.depositCount) ? userData.taskProgress.depositCount : 0;
+                            if (depCount > 0) isValidPromo = false;
+                        }
+                        const usageCount = (userData.promoUsage && userData.promoUsage[order.promoCode]) || 0;
+                        const limit = (order.promoCode === 'IC-50P-300TEX' || order.promoCode === 'IC-150P-5K') ? 3 : 2;
+                        if (isValidPromo && usageCount < limit) {
+                            bonusAmount = parseFloat((finalAmount * (promo.bonusPercentage / 100)).toFixed(2));
+                            if (promo.maxBonus) {
+                                bonusAmount = Math.min(bonusAmount, promo.maxBonus);
+                            }
+                            updates[`users/${userId}/promoUsage/${order.promoCode}`] = firebase.database.ServerValue.increment(1);
                         }
                     }
                 }
 
                 // ২. ব্যালেন্স ও হিস্ট্রি আপডেট অবজেক্ট
-                const updates = {};
                 updates[`users/${userId}/realBalance`] = firebase.database.ServerValue.increment(finalAmount);
                 if (bonusAmount > 0) {
                     updates[`users/${userId}/bonusBalance`] = firebase.database.ServerValue.increment(bonusAmount);
@@ -1939,6 +1950,8 @@ app.post('/api/crypto/webhook', async (req, res) => {
                 updates[`users/${userId}/taskProgress/depositCount`] = firebase.database.ServerValue.increment(1);
                 updates[`users/${userId}/dailyBonus/qualifyingDeposit`] = firebase.database.ServerValue.increment(finalAmount);
                 updates[`users/${userId}/transactions/${orderId}/status`] = 'succeeded';
+                updates[`users/${userId}/transactions/${orderId}/processedByServer`] = true;
+                updates[`depositRequests/${orderId}/processedByServer`] = true;
 
                 // ৩. ৫% রেফারেল কমিশন স্বয়ংক্রিয়ভাবে মেন্টর ওয়ালেটে পাঠানো
                 if (userData.mentorId) {
@@ -2097,11 +2110,22 @@ async function runTradeResolutionLoop() {
                     const previousBal = currentBal + parseFloat(trade.amount || 0);
                     const expWinBal = currentBal + (parseFloat(trade.amount || 0) * payoutRate);
 
+                    const rawDurSec = trade.durationSeconds
+                        ? parseFloat(trade.durationSeconds)
+                        : (trade.durationMinutes
+                            ? parseFloat(trade.durationMinutes) * 60
+                            : (trade.expiryTimestamp && (trade.timestamp || trade.openTime)
+                                ? Math.max(1, Math.round((trade.expiryTimestamp - (trade.timestamp || trade.openTime)) / 1000))
+                                : (parseFloat(trade.duration) || 60)));
+                    const durLabel = rawDurSec >= 60
+                        ? `${(rawDurSec / 60) % 1 === 0 ? (rawDurSec / 60) : (rawDurSec / 60).toFixed(1)} min (${Math.round(rawDurSec)}s)`
+                        : `${Math.round(rawDurSec)} sec`;
+
                     const msg = `🟢 <b>New Trade Opened</b>\n\n` +
                         `👤 <b>Name:</b> ${user.name || 'Trader'}\n` +
                         `🆔 <b>UID:</b> ${uid}\n` +
                         `📈 <b>Market:</b> ${trade.market}\n` +
-                        `⏱ <b>Duration:</b> ${trade.expiryType === 'time' ? trade.expiryType : 'Seconds'}\n` +
+                        `⏱ <b>Duration:</b> ${durLabel}\n` +
                         `📊 <b>Direction:</b> ${trade.direction}\n` +
                         `💵 <b>Amount:</b> $${trade.amount}\n` +
                         `⏮ <b>Previous Total Balance:</b> $${previousBal.toFixed(2)}\n` +
