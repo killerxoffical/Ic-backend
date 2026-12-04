@@ -1,0 +1,11 @@
+name = "ic-backend"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ic-candles"
+database_id = "1c105e6c-1af5-484e-9f01-92668205a626"
+
+[triggers]
+crons = ["* * * * *"]
