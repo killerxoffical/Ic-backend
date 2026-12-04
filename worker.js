@@ -323,12 +323,13 @@ async function handleHistoryRequest(request, env, marketId) {
         }
     }
 
-    // Bootstrap deterministic initial history if D1 shard has fewer than 60 candles yet (brand new deployment)
-    if (out.length < 60) {
+    // Bootstrap deterministic initial history if D1 shard has fewer than 360 candles yet (brand new deployment)
+    const minNeeded = use15mTable ? 720 : 720; // 720x15m = 7.5 days (180x 1h bars), 720x1m = 12h (144x 5m bars)
+    if (out.length < minNeeded) {
         const stepMs = (use15mTable ? 900 : 60) * 1000;
         const endTs = Math.floor(Date.now() / stepMs) * stepMs;
         const existingFirstTs = out.length > 0 ? out[0].timestamp : endTs + stepMs;
-        const needed = Math.min(180, 120 - out.length);
+        const needed = Math.min(minNeeded, minNeeded - out.length);
         let prev = out.length > 0 ? out[0].open : basePriceForMarket(marketId);
         const backfill = [];
         for (let i = needed; i >= 1; i--) {
