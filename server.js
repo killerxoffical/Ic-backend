@@ -1791,13 +1791,17 @@ const NOWPAYMENTS_API_KEY = "C8H6P5A-0QXM6SS-PHDQ107-SVN7AYG";
 // ১. পেমেন্ট ইনভয়েস তৈরি করার এপিআই
 app.post('/api/crypto/create-payment', async (req, res) => {
     try {
-        const { userId, amountUSD, userName, userEmail, currencySymbol, promoCode } = req.body;
+        const { userId, amountUSD, userName, userEmail, currencySymbol, promoCode, returnUrl } = req.body;
         if (!userId || !amountUSD || parseFloat(amountUSD) <= 0) {
             return res.status(400).json({ error: 'Invalid deposit parameters' });
         }
 
         const orderId = 'CRYPTO_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
         const serverOrigin = (cachedServerUrl || 'https://ic-backend-l5sm.onrender.com').replace(/\/$/, '');
+        let baseReturnUrl = 'https://ictex.iceiy.com';
+        if (typeof returnUrl === 'string' && /^https?:\/\//i.test(returnUrl.trim())) {
+            baseReturnUrl = returnUrl.trim().split('?')[0].split('#')[0];
+        }
 
         const payload = {
             price_amount: parseFloat(amountUSD),
@@ -1805,8 +1809,8 @@ app.post('/api/crypto/create-payment', async (req, res) => {
             order_id: orderId,
             order_description: `Deposit for User ID ${userId}`,
             ipn_callback_url: `${serverOrigin}/api/crypto/webhook`,
-            success_url: "https://ictex.iceiy.com",
-            cancel_url: "https://ictex.iceiy.com",
+            success_url: `${baseReturnUrl}?crypto_status=success&order_id=${encodeURIComponent(orderId)}`,
+            cancel_url: `${baseReturnUrl}?crypto_status=canceled&order_id=${encodeURIComponent(orderId)}`,
             is_fee_paid_by_user: false
         };
 
@@ -2010,6 +2014,8 @@ app.post('/api/crypto/webhook', async (req, res) => {
             } else {
                 console.log(`ℹ️ [Crypto Webhook] Order ${orderId} already processed.`);
             }
+        } else if ((paymentStatus === 'failed' || paymentStatus === 'expired' || paymentStatus === 'refunded') && orderId) {
+            await cancelUnpaidCryptoOrder(orderId, paymentStatus);
         }
         res.status(200).send('OK');
     } catch (e) {
@@ -2017,6 +2023,63 @@ app.post('/api/crypto/webhook', async (req, res) => {
         res.status(500).send('Error');
     }
 });
+
+async function cancelUnpaidCryptoOrder(orderId, reason = 'canceled') {
+    if (!orderId) return { ok: false, status: 'invalid' };
+    const orderRef = db.ref(`crypto_deposit_orders/${orderId}`);
+    const orderSnap = await orderRef.once('value');
+    if (!orderSnap.exists()) return { ok: false, status: 'not_found' };
+    const order = orderSnap.val() || {};
+    const lock = await orderRef.child('status').transaction(curr => {
+        if (curr === 'completed' || curr === 'confirming' || curr === 'sending') return;
+        return 'canceled';
+    });
+    if (lock.committed && lock.snapshot.val() === 'canceled') {
+        const updates = {};
+        updates[`crypto_deposit_orders/${orderId}/canceledAt`] = Date.now();
+        updates[`crypto_deposit_orders/${orderId}/cancelReason`] = String(reason || 'canceled');
+        if (order.userId) {
+            updates[`users/${order.userId}/transactions/${orderId}/status`] = 'canceled';
+            updates[`users/${order.userId}/transactions/${orderId}/processedByServer`] = true;
+        }
+        await db.ref().update(updates);
+        return { ok: true, status: 'canceled' };
+    }
+    return { ok: false, status: order.status || 'locked' };
+}
+
+app.post('/api/crypto/cancel-order', async (req, res) => {
+    try {
+        const { userId, orderId } = req.body || {};
+        if (!userId || !orderId) return res.status(400).json({ error: 'Missing userId or orderId' });
+        const orderSnap = await db.ref(`crypto_deposit_orders/${orderId}`).once('value');
+        if (!orderSnap.exists()) return res.status(404).json({ error: 'Order not found' });
+        const order = orderSnap.val() || {};
+        if (order.userId !== userId) return res.status(403).json({ error: 'Unauthorized order' });
+        const result = await cancelUnpaidCryptoOrder(orderId, 'user_back_or_cancel');
+        res.json({ success: true, ...result });
+    } catch (e) {
+        console.error('Crypto Cancel Order Error:', e.message);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Expire stale unpaid crypto orders older than 60 minutes so they never remain Pending forever
+setInterval(async () => {
+    try {
+        const cutoff = Date.now() - 60 * 60 * 1000;
+        const snap = await db.ref('crypto_deposit_orders').orderByChild('status').equalTo('waiting').once('value');
+        if (!snap.exists()) return;
+        const orders = snap.val() || {};
+        for (const [oid, ord] of Object.entries(orders)) {
+            if (ord && ord.createdAt && ord.createdAt < cutoff) {
+                await cancelUnpaidCryptoOrder(oid, 'expired_timeout');
+            }
+        }
+    } catch (e) {
+        console.warn('Stale crypto order cleanup error:', e.message);
+    }
+}, 15 * 60 * 1000);
 
 // ⚡ HIGH-PERFORMANCE IN-MEMORY TRADE RESOLUTION ENGINE (Zero-Bandwidth, Batched 100+ Concurrent Safe, Non-Fake Sync)
 const processingTrades = new Set(); // ডাবল রেজোলিউশন প্রতিরোধক মেমোরি গার্ড
